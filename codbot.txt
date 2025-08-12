@@ -1,0 +1,433 @@
+# bot.py
+import os
+import logging
+import sqlite3
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from aiogram import Bot, Dispatcher, executor, types
+from aiogram.types import LabeledPrice
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.jobstores.base import JobLookupError
+
+# --- config ---
+load_dotenv()
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID")  # например @maksimovpro
+ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
+PROVIDER_TOKEN = os.getenv("PROVIDER_TOKEN", "")  # платежи (оставь пустым если не используешь)
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+MAX_SCHEDULE_DAYS = 30
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN не задан в .env")
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(bot)
+
+# --- Database helpers ---
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS scheduled_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        creator_id INTEGER,
+        text TEXT,
+        media_file_id TEXT,
+        media_type TEXT,
+        buttons TEXT,
+        reactions TEXT,
+        send_ts INTEGER,
+        channel TEXT,
+        posted INTEGER DEFAULT 0,
+        channel_message_id INTEGER
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS reaction_counts (
+        post_id INTEGER,
+        reaction_key TEXT,
+        count INTEGER DEFAULT 0,
+        PRIMARY KEY (post_id, reaction_key)
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS paid_subscriptions (
+        user_id INTEGER PRIMARY KEY,
+        active INTEGER DEFAULT 0,
+        until_ts INTEGER
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT
+    )
+    """)
+    # example: mark "premium" feature cost (in minimal currency units) as setting
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("premium_price_cents", "100"))
+    conn.commit()
+    conn.close()
+
+def db_conn():
+    return sqlite3.connect(DB_PATH)
+
+# --- Scheduler ---
+scheduler = BackgroundScheduler()
+scheduler.start()
+
+def schedule_post_job(post_id, send_dt):
+    job_id = f"post_{post_id}"
+    # remove old if exists
+    try:
+        scheduler.remove_job(job_id)
+    except JobLookupError:
+        pass
+    scheduler.add_job(send_scheduled_post, 'date', run_date=send_dt, args=[post_id], id=job_id)
+    logging.info(f"Scheduled job {job_id} at {send_dt}")
+
+# --- Core sending function ---
+def send_scheduled_post(post_id):
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT text, media_file_id, media_type, buttons, reactions, channel FROM scheduled_posts WHERE id=? AND posted=0", (post_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return
+    text, media_file_id, media_type, buttons_s, reactions_s, channel = row
+    # build keyboard
+    kb = types.InlineKeyboardMarkup()
+    buttons = []
+    if buttons_s:
+        # buttons stored as pipe-separated label|url optional
+        for b in buttons_s.split("||"):
+            if not b: continue
+            parts = b.split("|", 1)
+            if len(parts) == 2 and parts[1].startswith("http"):
+                kb.add(types.InlineKeyboardButton(parts[0], url=parts[1]))
+            else:
+                kb.add(types.InlineKeyboardButton(parts[0], callback_data=f"btn:custom:{parts[0]}"))
+    # reactions: e.g. like👍||fire🔥 -> create buttons with counts
+    reactions = reactions_s.split("||") if reactions_s else []
+    for r in reactions:
+        key = r.strip()
+        if not key: continue
+        cur.execute("SELECT count FROM reaction_counts WHERE post_id=? AND reaction_key=?", (post_id, key))
+        rc = cur.fetchone()
+        cnt = rc[0] if rc else 0
+        kb.add(types.InlineKeyboardButton(f"{key} {cnt}", callback_data=f"react:{post_id}:{key}"))
+    # special "KRUZ" button (кружочек) — callback will check subscription
+    kb.add(types.InlineKeyboardButton("Кружочек", callback_data=f"kruz:{post_id}"))
+
+    # send message to channel
+    try:
+        if media_file_id:
+            if media_type == "photo":
+                sent = bot.send_photo(chat_id=channel, photo=media_file_id, caption=text or "", reply_markup=kb)
+            elif media_type == "video":
+                sent = bot.send_video(chat_id=channel, video=media_file_id, caption=text or "", reply_markup=kb)
+            else:
+                sent = bot.send_message(chat_id=channel, text=text or "", reply_markup=kb)
+        else:
+            sent = bot.send_message(chat_id=channel, text=text or "", reply_markup=kb)
+    except Exception as e:
+        logging.exception("Ошибка при отправке поста в канал")
+        conn.close()
+        return
+
+    # store channel message id to update reaction counts later
+    channel_msg_id = getattr(sent, "message_id", None)
+    cur.execute("UPDATE scheduled_posts SET posted=1, channel_message_id=? WHERE id=?", (channel_msg_id, post_id))
+    conn.commit()
+    conn.close()
+    logging.info(f"Posted scheduled post {post_id} to {channel} msg_id={channel_msg_id}")
+
+# --- Utilities ---
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+def within_30_days(dt: datetime):
+    now = datetime.utcnow()
+    return now <= dt <= now + timedelta(days=MAX_SCHEDULE_DAYS)
+
+# --- Simple composer state (in-memory) ---
+composer = {}  # user_id -> dict with composing data
+
+# --- Handlers ---
+@dp.message_handler(commands=['start'])
+async def cmd_start(message: types.Message):
+    await message.reply("Привет! Я бот для планирования публикации. Чтобы создать пост, отправь /newpost. Для админов: /stats, /setpaid")
+
+@dp.message_handler(commands=['newpost'])
+async def cmd_newpost(message: types.Message):
+    user_id = message.from_user.id
+    composer[user_id] = {"step":"text", "creator": user_id, "channel": CHANNEL_ID}
+    await message.reply("Начинаем создание поста.\nШаг 1/5 — отправь текст поста (или напиши /skip чтобы пропустить).")
+
+@dp.message_handler(lambda msg: composer.get(msg.from_user.id) and composer[msg.from_user.id]['step']=='text', content_types=types.ContentType.TEXT)
+async def compose_text(message: types.Message):
+    user_id = message.from_user.id
+    text = message.text
+    if text == "/skip":
+        composer[user_id]["text"] = ""
+    else:
+        composer[user_id]["text"] = text
+    composer[user_id]["step"] = "media"
+    await message.reply("Шаг 2/5 — пришли фото/видео, или напиши /skip если без медиа.")
+
+@dp.message_handler(lambda msg: composer.get(msg.from_user.id) and composer[msg.from_user.id]['step']=='media', content_types=types.ContentType.ANY)
+async def compose_media(message: types.Message):
+    user_id = message.from_user.id
+    if message.text == "/skip":
+        composer[user_id]["media_file_id"] = None
+        composer[user_id]["media_type"] = None
+        composer[user_id]["step"] = "buttons"
+        await message.reply("Шаг 3/5 — опциональные кнопки. Формат: Label|url. Можно несколько — отправляи в каждои строке. Или /skip.")
+        return
+
+    # photo
+    if message.photo:
+        file_id = message.photo[-1].file_id
+        composer[user_id]["media_file_id"] = file_id
+        composer[user_id]["media_type"] = "photo"
+    elif message.video:
+        composer[user_id]["media_file_id"] = message.video.file_id
+        composer[user_id]["media_type"] = "video"
+    else:
+        await message.reply("Нужно прислать фото/видео или /skip")
+        return
+
+    composer[user_id]["step"] = "buttons"
+    await message.reply("Шаг 3/5 — опциональные кнопки. Формат: Label|url. Можно несколько — отправляи в каждои строке. Или /skip.")
+
+@dp.message_handler(lambda msg: composer.get(msg.from_user.id) and composer[msg.from_user.id]['step']=='buttons', content_types=types.ContentType.TEXT)
+async def compose_buttons(message: types.Message):
+    user_id = message.from_user.id
+    text = message.text
+    if text == "/skip":
+        composer[user_id]["buttons"] = ""
+    else:
+        # normalize: split lines, join with '||' and validate minimal
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        composer[user_id]["buttons"] = "||".join(lines)
+    composer[user_id]["step"] = "reactions"
+    await message.reply("Шаг 4/5 — укажи реакции (через ||), например: 👍||🔥||😮 или /skip.")
+
+@dp.message_handler(lambda msg: composer.get(msg.from_user.id) and composer[msg.from_user.id]['step']=='reactions', content_types=types.ContentType.TEXT)
+async def compose_reactions(message: types.Message):
+    user_id = message.from_user.id
+    text = message.text
+    if text == "/skip":
+        composer[user_id]["reactions"] = ""
+    else:
+        # store as pipe separated
+        parts = [p.strip() for p in text.split("||") if p.strip()]
+        composer[user_id]["reactions"] = "||".join(parts)
+    composer[user_id]["step"] = "schedule"
+    await message.reply("Шаг 5/5 — укажи время отправки в формате YYYY-MM-DD HH:MM (UTC). Максимум +30 днеи.\nНапример: 2025-08-20 12:00\nИли напиши /now чтобы опубликовать сразу.")
+
+@dp.message_handler(lambda msg: composer.get(msg.from_user.id) and composer[msg.from_user.id]['step']=='schedule', content_types=types.ContentType.TEXT)
+async def compose_schedule(message: types.Message):
+    user_id = message.from_user.id
+    text = message.text.strip()
+    if text == "/now":
+        send_dt = datetime.utcnow()
+    else:
+        try:
+            send_dt = datetime.strptime(text, "%Y-%m-%d %H:%M")
+        except ValueError:
+            await message.reply("Неверныи формат. Используи YYYY-MM-DD HH:MM или /now")
+            return
+    if not within_30_days(send_dt):
+        await message.reply(f"Время должно быть от сеичас до +{MAX_SCHEDULE_DAYS} днеи.")
+        return
+
+    # save post to DB
+    data = composer.pop(user_id)
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("""
+    INSERT INTO scheduled_posts (creator_id, text, media_file_id, media_type, buttons, reactions, send_ts, channel)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        user_id,
+        data.get("text",""),
+        data.get("media_file_id"),
+        data.get("media_type"),
+        data.get("buttons",""),
+        data.get("reactions",""),
+        int(send_dt.timestamp()),
+        CHANNEL_ID
+    ))
+    post_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    # schedule job
+    schedule_post_job(post_id, send_dt)
+
+    await message.reply(f"Пост запланирован (id={post_id}) на {send_dt} UTC.")
+    # if send_dt == now -> will be sent immediately by scheduler (or we can call directly)
+    if (datetime.utcnow() - send_dt).total_seconds() < 5:
+        # call immediately async-safe
+        scheduler.add_job(send_scheduled_post, args=[post_id], id=f"post_immediate_{post_id}", replace_existing=True, run_date=datetime.utcnow()+timedelta(seconds=1))
+
+# --- Callbacks for reactions, custom buttons, KRUZ (кружочек) ---
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("react:"))
+async def on_react(callback_query: types.CallbackQuery):
+    # format: react:post_id:reaction_key
+    parts = callback_query.data.split(":", 2)
+    if len(parts) < 3:
+        await callback_query.answer("Ошибка.")
+        return
+    post_id = int(parts[1])
+    reaction_key = parts[2]
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO reaction_counts (post_id, reaction_key, count) VALUES (?, ?, 0)", (post_id, reaction_key))
+    cur.execute("UPDATE reaction_counts SET count = count + 1 WHERE post_id=? AND reaction_key=?", (post_id, reaction_key))
+    conn.commit()
+    cur.execute("SELECT count FROM reaction_counts WHERE post_id=? AND reaction_key=?", (post_id, reaction_key))
+    new_count = cur.fetchone()[0]
+    # update button text in channel message if we have stored channel_message_id
+    cur.execute("SELECT channel, channel_message_id FROM scheduled_posts WHERE id=?", (post_id,))
+    r = cur.fetchone()
+    if r and r[1]:
+        chat = r[0]
+        msg_id = r[1]
+        # rebuild keyboard with updated counts
+        # fetch reactions for this post
+        cur.execute("SELECT reaction_key, count FROM reaction_counts WHERE post_id=?", (post_id,))
+        reactions = cur.fetchall()
+        kb = types.InlineKeyboardMarkup()
+        for rk, cnt in reactions:
+            kb.add(types.InlineKeyboardButton(f"{rk} {cnt}", callback_data=f"react:{post_id}:{rk}"))
+        kb.add(types.InlineKeyboardButton("Кружочек", callback_data=f"kruz:{post_id}"))
+        try:
+            await bot.edit_message_reply_markup(chat_id=chat, message_id=msg_id, reply_markup=kb)
+        except Exception as e:
+            logging.exception("Не удалось обновить клавиатуру в канале")
+    conn.close()
+    await callback_query.answer(f"Вы проголосовали {reaction_key}. Всего: {new_count}")
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("btn:custom:"))
+async def on_custom_button(callback_query: types.CallbackQuery):
+    label = callback_query.data.split(":",2)[2]
+    await callback_query.answer(f"Нажата кнопка: {label}")
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("kruz:"))
+async def on_kruz(callback_query: types.CallbackQuery):
+    # Специальная кнопка "Кружочек" — проверяем подписку
+    parts = callback_query.data.split(":")
+    post_id = int(parts[1]) if len(parts) > 1 else None
+    user_id = callback_query.from_user.id
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT active, until_ts FROM paid_subscriptions WHERE user_id=?", (user_id,))
+    r = cur.fetchone()
+    active = False
+    if r:
+        active = bool(r[0]) and (r[1] is None or r[1] > int(datetime.utcnow().timestamp()))
+    if active:
+        await callback_query.answer("Спасибо — ваш Кружочек активен! Вот бонусныи контент.")
+        # можно отправить приватное сообщение, медиа или дать эксклюзивныи контент
+        await bot.send_message(user_id, "Вот секрет от автора — скидка 20% на платные фичи. (Пример контента)")
+    else:
+        # предложим оплатить подписку
+        await callback_query.answer()
+        if PROVIDER_TOKEN:
+            price_cents = int(get_setting("premium_price_cents") or 100)
+            prices = [LabeledPrice(label="Подписка: Кружочек (30 днеи)", amount=price_cents)]
+            await bot.send_invoice(user_id,
+                                   title="Подписка Кружочек — 30 днеи",
+                                   description="Доступ к эксклюзивному кружочку и бонусам.",
+                                   provider_token=PROVIDER_TOKEN,
+                                   currency="USD",  # замени на нужную валюту (требуется проваидер)
+                                   prices=prices,
+                                   start_parameter="kruz_sub",
+                                   payload=f"kruz_sub:{user_id}")
+        else:
+            await bot.send_message(user_id, "Функция платная, но платежныи проваидер не настроен. Обратись к администратору.")
+
+# --- Payments handlers (basic flow) ---
+@dp.pre_checkout_query_handler(lambda q: True)
+async def pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
+    # здесь можно валидировать payload
+    await bot.answer_pre_checkout_query(pre_checkout_q.id, ok=True)
+
+@dp.message_handler(content_types=types.ContentType.SUCCESSFUL_PAYMENT)
+async def successful_payment(message: types.Message):
+    # пометим пользователя как подписчика на 30 днеи
+    user_id = message.from_user.id
+    # простая логика — 30 днеи от now
+    until = datetime.utcnow() + timedelta(days=30)
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("INSERT OR REPLACE INTO paid_subscriptions (user_id, active, until_ts) VALUES (?, ?, ?)", (user_id, 1, int(until.timestamp())))
+    conn.commit()
+    conn.close()
+    await message.reply("Оплата получена — подписка активирована на 30 днеи. Спасибо!")
+
+# --- Admin commands ---
+@dp.message_handler(commands=['stats'])
+async def cmd_stats(message: types.Message):
+    if not is_admin(message.from_user.id):
+        await message.reply("Только для админов.")
+        return
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM scheduled_posts")
+    total = cur.fetchone()[0]
+    cur.execute("SELECT COUNT(*) FROM scheduled_posts WHERE posted=0")
+    pending = cur.fetchone()[0]
+    conn.close()
+    await message.reply(f"Всего постов: {total}\nВ очереди: {pending}")
+
+@dp.message_handler(commands=['setpaid'])
+async def cmd_setpaid(message: types.Message):
+    # простая команда для установки цены премиума
+    if not is_admin(message.from_user.id):
+        await message.reply("Только админы.")
+        return
+    parts = message.text.split()
+    if len(parts) != 2:
+        await message.reply("Использование: /setpaid <price_cents>")
+        return
+    v = parts[1]
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", ("premium_price_cents", v))
+    conn.commit()
+    conn.close()
+    await message.reply(f"Цена премиума установлена: {v} (центов/миним. единиц).")
+
+def get_setting(key):
+    conn = db_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM settings WHERE key=?", (key,))
+    r = cur.fetchone()
+    conn.close()
+    return r[0] if r else None
+
+# --- On startup: load pending scheduled posts ---
+def load_pending_jobs():
+    conn = db_conn()
+    cur = conn.cursor()
+    now_ts = int(datetime.utcnow().timestamp())
+    cur.execute("SELECT id, send_ts FROM scheduled_posts WHERE posted=0")
+    rows = cur.fetchall()
+    conn.close()
+    for post_id, send_ts in rows:
+        send_dt = datetime.utcfromtimestamp(send_ts)
+        if send_dt < datetime.utcnow():
+            # if missed (bot was offline when time passed) — send immediately
+            scheduler.add_job(send_scheduled_post, 'date', run_date=datetime.utcnow()+timedelta(seconds=2), args=[post_id], id=f"post_recover_{post_id}")
+        else:
+            schedule_post_job(post_id, send_dt)
+
+if __name__ == "__main__":
+    init_db()
+    load_pending_jobs()
+    executor.start_polling(dp, skip_updates=True)
